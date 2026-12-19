@@ -197,16 +197,26 @@ class ReleaseCrafter {
   // Get git log
   getGitLog(since = '1.0.0') {
     try {
-      const cmd = `git log --since="${since}" --pretty=format:"%H|%an|%ae|%s|%b" --no-merges`;
-      const output = execSync(cmd, { cwd: this.gitDir, encoding: 'utf-8' });
-      return output.trim().split('\n').filter(l => l).map(l => {
-        const parts = l.split('|');
+      // `since` is a tag or version. If it is not a git ref, read all commits.
+      let range = 'HEAD';
+      if (since && typeof since === 'string') {
+        try {
+          execSync('git rev-parse --verify --quiet ' + JSON.stringify(since + '^{commit}'), { cwd: this.gitDir, stdio: 'ignore' });
+          range = since + '..HEAD';
+        } catch (e) {
+          range = 'HEAD';
+        }
+      }
+      const format = '%H%x1f%an%x1f%ae%x1f%s%x1f%b%x1e';
+      const output = execSync('git log ' + range + ' --pretty=format:' + JSON.stringify(format) + ' --no-merges', { cwd: this.gitDir, encoding: 'utf-8' });
+      return output.split('\x1e').map(r => r.replace(/^\n+/, '')).filter(r => r.trim()).map(record => {
+        const parts = record.split('\x1f');
         return {
-          hash: parts[0],
-          author: parts[1],
-          email: parts[2],
-          message: parts[3],
-          body: parts.slice(4).join('|')
+          hash: parts[0] || '',
+          author: parts[1] || '',
+          email: parts[2] || '',
+          message: parts[3] || '',
+          body: (parts[4] || '').trim()
         };
       });
     } catch (e) {
@@ -437,35 +447,69 @@ class ReleaseCrafter {
     return this.renderTemplate(template, data);
   }
 
-  // Render template with data
+  // Render template with data (nested {{#if}} and {{#each}} blocks supported)
   renderTemplate(template, data) {
-    let output = template;
-    
-    // Simple template engine
-    // Handle {{#if condition}} blocks
-    output = output.replace(/\{\{#if (\w+)\}\}([\s\S]*?)\{\{\/if\}\}/g, (match, key, content) => {
-      const value = data[key];
-      if (Array.isArray(value) ? value.length > 0 : (value !== undefined && value !== null && value !== false)) {
-        return content;
+    const lookup = (scope, key) => {
+      if (key.startsWith('this.')) {
+        const item = scope.this || {};
+        return item[key.slice(5)];
       }
-      return '';
-    });
-
-    // Handle {{#each array}} blocks
-    output = output.replace(/\{\{#each (\w+)\}\}([\s\S]*?)\{\{\/each\}\}/g, (match, key, content) => {
-      const array = data[key];
-      if (!Array.isArray(array) || array.length === 0) return '';
-      return array.map(item => {
-        return content.replace(/\{\{this\.(\w+)\}\}/g, (m, prop) => item[prop] || '');
-      }).join('');
-    });
-
-    // Handle simple {{variable}} replacements
-    output = output.replace(/\{\{(\w+)\}\}/g, (match, key) => {
-      return data[key] !== undefined ? data[key] : '';
-    });
-
-    return output;
+      return scope[key];
+    };
+    const render = (text, scope) => {
+      let out = '';
+      let i = 0;
+      while (i < text.length) {
+        const open = text.indexOf('{{', i);
+        if (open === -1) { out += text.slice(i); break; }
+        out += text.slice(i, open);
+        const close = text.indexOf('}}', open);
+        if (close === -1) { out += text.slice(open); break; }
+        const tag = text.slice(open + 2, close).trim();
+        if (tag.startsWith('#') && !tag.startsWith('/')) {
+          const parts = tag.slice(1).trim().split(/\s+/);
+          const kind = parts[0];
+          const key = parts[1] || '';
+          let depth = 1;
+          let cursor = close + 2;
+          let endOpen = -1;
+          let endClose = -1;
+          while (depth > 0) {
+            const next = text.indexOf('{{', cursor);
+            if (next === -1) break;
+            const nextClose = text.indexOf('}}', next);
+            if (nextClose === -1) break;
+            const inner = text.slice(next + 2, nextClose).trim();
+            if (inner.startsWith('#') && inner.slice(1).trim().split(/\s+/)[0] === kind) depth += 1;
+            else if (inner === '/' + kind) {
+              depth -= 1;
+              if (depth === 0) { endOpen = next; endClose = nextClose + 2; }
+            }
+            cursor = nextClose + 2;
+          }
+          if (depth !== 0) { out += text.slice(open, close + 2); i = close + 2; continue; }
+          const content = text.slice(close + 2, endOpen);
+          const value = lookup(scope, key);
+          if (kind === 'if') {
+            const truthy = Array.isArray(value) ? value.length > 0 : (value !== undefined && value !== null && value !== false && value !== '');
+            if (truthy) out += render(content, scope);
+          } else if (kind === 'each' && Array.isArray(value)) {
+            for (const item of value) {
+              out += render(content, Object.assign({}, scope, { this: item }, item));
+            }
+          }
+          i = endClose;
+          continue;
+        }
+        if (!tag.startsWith('/')) {
+          const value = lookup(scope, tag);
+          if (value !== undefined && value !== null) out += String(value);
+        }
+        i = close + 2;
+      }
+      return out;
+    };
+    return render(template, Object.assign({}, data)).replace(/\n{3,}/g, '\n\n').trim() + '\n';
   }
 
   // Generate HTML changelog
@@ -872,6 +916,11 @@ const library = {
 };
 
 // ============ CLI ============
+function argValue(args, flag) {
+  const index = args.indexOf(flag);
+  return index !== -1 && args[index + 1] !== undefined && !String(args[index + 1]).startsWith('--') ? args[index + 1] : undefined;
+}
+
 function cli(args) {
   const command = args[0];
   const rc = new ReleaseCrafter();
@@ -880,10 +929,10 @@ function cli(args) {
     try {
       switch (command) {
         case 'generate':
-          const genSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
-          const genFormat = args.find((a, i) => a === '--format' && args[i+1]) || 'markdown';
-          const genOutput = args.find((a, i) => a === '--output' && args[i+1]);
-          const genTemplate = args.find((a, i) => a === '--template' && args[i+1]) || 'default';
+          const genSince = argValue(args, '--since') || '1.0.0';
+          const genFormat = argValue(args, '--format') || 'markdown';
+          const genOutput = argValue(args, '--output');
+          const genTemplate = argValue(args, '--template') || 'default';
           rc.template = genTemplate;
           if (genOutput) {
             rc.writeChangelog(genSince, genOutput, genFormat);
@@ -893,24 +942,24 @@ function cli(args) {
           }
           break;
         case 'html':
-          const htmlSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const htmlSince = argValue(args, '--since') || '1.0.0';
           console.log('\n' + rc.generateHTMLChangelog(htmlSince) + '\n');
           break;
         case 'json':
-          const jsonSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const jsonSince = argValue(args, '--since') || '1.0.0';
           console.log('\n' + rc.generateJSONChangelog(jsonSince) + '\n');
           break;
         case 'yaml':
-          const yamlSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const yamlSince = argValue(args, '--since') || '1.0.0';
           console.log('\n' + rc.generateYAMLChangelog(yamlSince) + '\n');
           break;
         case 'xml':
-          const xmlSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const xmlSince = argValue(args, '--since') || '1.0.0';
           console.log('\n' + rc.generateXMLChangelog(xmlSince) + '\n');
           break;
         case 'append':
-          const appendSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
-          const appendOutput = args.find((a, i) => a === '--output' && args[i+1]) || 'CHANGELOG.md';
+          const appendSince = argValue(args, '--since') || '1.0.0';
+          const appendOutput = argValue(args, '--output') || 'CHANGELOG.md';
           rc.appendChangelog(appendSince, appendOutput);
           console.log(`\n✅ Changelog appended to ${appendOutput}\n`);
           break;
@@ -920,30 +969,30 @@ function cli(args) {
           for (const tag of tags) console.log(`  • ${tag}`);
           break;
         case 'next-version':
-          const nvType = args.find((a, i) => a === '--type' && args[i+1]) || 'patch';
-          const nvCurrent = args.find((a, i) => a === '--current' && args[i+1]) || rc.getLatestTag();
+          const nvType = argValue(args, '--type') || 'patch';
+          const nvCurrent = argValue(args, '--current') || rc.getLatestTag();
           console.log(`\n📦 Next version: ${rc.generateNextVersion(nvCurrent, nvType)}\n`);
           break;
         case 'breaking':
-          const breakingSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const breakingSince = argValue(args, '--since') || '1.0.0';
           const breaking = rc.detectBreaking(rc.getGitLog(breakingSince));
           console.log(`\n💥 Breaking changes (${breaking.length}):\n`);
           for (const b of breaking) console.log(`  • ${b.message} (@${b.hash})`);
           break;
         case 'contributors':
-          const contribSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const contribSince = argValue(args, '--since') || '1.0.0';
           const contributors = rc.getContributors(rc.getGitLog(contribSince));
           console.log(`\n👥 Contributors (${contributors.length}):\n`);
           for (const c of contributors) console.log(`  • ${c.name} ${c.email ? `<${c.email}>` : ''} (${c.commits} commits)`);
           break;
         case 'issues':
-          const issuesSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const issuesSince = argValue(args, '--since') || '1.0.0';
           const issues = rc.getIssuesFromCommits(rc.getGitLog(issuesSince));
           console.log(`\n📋 Issues (${issues.length}):\n`);
           for (const i of issues) console.log(`  • #${i}`);
           break;
         case 'stats':
-          const statsSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const statsSince = argValue(args, '--since') || '1.0.0';
           const stats = rc.getCommitStats(statsSince);
           console.log(`\n📊 Commit Stats:\n`);
           console.log(`  Total: ${stats.total}`);
@@ -951,26 +1000,26 @@ function cli(args) {
           console.log(`  By category:`, stats.byCategory);
           break;
         case 'search':
-          const searchQuery = args.find((a, i) => a === '--query' && args[i+1]);
-          const searchSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const searchQuery = argValue(args, '--query');
+          const searchSince = argValue(args, '--since') || '1.0.0';
           if (!searchQuery) { console.error('Usage: release-crafter search --query <text>'); process.exit(1); }
           const results = rc.searchCommits(searchQuery, searchSince);
           console.log(`\n🔍 Search results (${results.length}):\n`);
           for (const r of results) console.log(`  • ${r.message} (@${r.hash.substring(0,7)})`);
           break;
         case 'summary':
-          const summarySince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const summarySince = argValue(args, '--since') || '1.0.0';
           console.log('\n' + rc.generateReleaseSummary(summarySince) + '\n');
           break;
         case 'release-notes':
-          const rnVersion = args.find((a, i) => a === '--version' && args[i+1]);
+          const rnVersion = argValue(args, '--version');
           if (!rnVersion) { console.error('Usage: release-crafter release-notes --version <version>'); process.exit(1); }
           const notes = rc.getReleaseNotes(rnVersion);
           if (notes) console.log('\n' + notes + '\n');
           else console.log('\nVersion not found\n');
           break;
         case 'validate':
-          const valFile = args.find((a, i) => a === '--file' && args[i+1]);
+          const valFile = argValue(args, '--file');
           if (!valFile) { console.error('Usage: release-crafter validate --file <file>'); process.exit(1); }
           const content = fs.readFileSync(valFile, 'utf-8');
           const validation = rc.validateChangelog(content);
@@ -979,14 +1028,14 @@ function cli(args) {
           if (validation.warnings.length) console.log('Warnings:', validation.warnings);
           break;
         case 'files':
-          const filesSince = args.find((a, i) => a === '--since' && args[i+1]) || '1.0.0';
+          const filesSince = argValue(args, '--since') || '1.0.0';
           const files = rc.getFilesChanged(filesSince);
           console.log(`\n📁 Files changed (${files.length}):\n`);
           for (const f of files) console.log(`  • ${f}`);
           break;
         case 'compare':
-          const v1 = args.find((a, i) => a === '--v1' && args[i+1]);
-          const v2 = args.find((a, i) => a === '--v2' && args[i+1]);
+          const v1 = argValue(args, '--v1');
+          const v2 = argValue(args, '--v2');
           if (!v1 || !v2) { console.error('Usage: release-crafter compare --v1 <version> --v2 <version>'); process.exit(1); }
           const diff = rc.getDiffBetweenVersions(v1, v2);
           console.log(`\n🔄 Diff between ${v1} and ${v2}:\n${diff}\n`);
@@ -1030,7 +1079,7 @@ library.contributorImpact = advanced.contributorImpact;
 library.releaseFrequency = advanced.releaseFrequency;
 library.validateSemver = advanced.validateSemver;
 
-module.exports = { ReleaseCrafter, library };
+module.exports = { ReleaseCrafter, library, cli };
 
 if (require.main === module) {
   cli(process.argv.slice(2));

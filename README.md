@@ -57,9 +57,9 @@ Writing release notes by hand is slow and easy to get wrong. release-crafter rea
 **Requirements:** Node.js 18+. Zero runtime dependencies.
 
 ```bash
-npm install -g release-crafter
+npm install -g .
 release-crafter generate
-release-crafter changelog --format markdown
+release-crafter generate --template compact
 ```
 
 Structured release notes in the terminal grouped by type, with breaking changes at the top.
@@ -67,8 +67,8 @@ Structured release notes in the terminal grouped by type, with breaking changes 
 ## Usage
 
 ```bash
-release-crafter generate --format html > notes.html
-release-crafter changelog --template detailed
+release-crafter generate --format html --output notes.html
+release-crafter generate --template detailed --since v1.0.0
 ```
 
 ## How it works
