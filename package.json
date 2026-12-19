@@ -1,0 +1,11 @@
+{
+  "name": "release-crafter",
+  "version": "1.0.0",
+  "description": "CLI tool that generates release notes and changelogs from git history",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node tests/release-crafter.test.js",
+    "ui": "npx serve static -l 3002"
+  },
+  "license": "MIT"
+}
